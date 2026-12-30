@@ -10808,6 +10808,8 @@ if ar.BackgroundAnimation~=false then
         local nextLabel=nil
         local transition=0
         local pendingFrame=nil
+        local pendingReady=false
+        local loadSignals={}
         local fps=tonumber(ar.BackgroundFPS) or 12
         if fps~=fps or fps==math.huge or fps<=0 then fps=12 end
         fps=math.clamp(fps,1,60)
@@ -10826,11 +10828,19 @@ if ar.BackgroundAnimation~=false then
             Image="",
             ImageTransparency=1,
             ScaleType="Crop",
+            ZIndex=label.ZIndex+1,
             Active=false,
             Selectable=false,
         },nil)
         overlay.Parent=label
         nextLabel=overlay
+        for _,imageLayer in ipairs({label,overlay}) do
+            table.insert(loadSignals,imageLayer:GetPropertyChangedSignal("IsLoaded"):Connect(function()
+                if pendingFrame and imageLayer==nextLabel and imageLayer.IsLoaded then
+                    pendingReady=true
+                end
+            end))
+        end
         -- This dark tint belongs to the background container. Later-created UI
         -- controls remain above it in the existing WindUI tree order.
         local shade=ak("Frame",{
@@ -10840,6 +10850,7 @@ if ar.BackgroundAnimation~=false then
             BackgroundColor3=Color3.new(0,0,0),
             BackgroundTransparency=1-dim,
             BorderSizePixel=0,
+            ZIndex=label.ZIndex+2,
             Active=false,
             Selectable=false,
         },nil)
@@ -10871,6 +10882,8 @@ if ar.BackgroundAnimation~=false then
             alive=false
             if playback then playback:Disconnect() playback=nil end
             if destroySignal then destroySignal:Disconnect() destroySignal=nil end
+            for _,signal in ipairs(loadSignals) do signal:Disconnect() end
+            table.clear(loadSignals)
         end
         destroySignal=label.Destroying:Connect(stopBackgroundAnimation)
         as.StopBackgroundAnimation=function()
@@ -10952,12 +10965,20 @@ if ar.BackgroundAnimation~=false then
             local elapsed=0
             local transitionDuration=math.min(0.12,interval*0.4)
             label.Image=assets[1]
+            label.ImageTransparency=baseTransparency
+            -- Wait for the initial texture to be available before animation starts.
+            while alive and not as.Destroyed and not label.IsLoaded do task.wait() end
+            if not alive or as.Destroyed then return end
             playback=game:GetService("RunService").RenderStepped:Connect(function(dt)
                 if not alive or as.Destroyed or not label.Parent then
                     stopBackgroundAnimation()
                     return
                 end
                 if as.Closed then return end
+                if transition==0 and pendingFrame and pendingReady then
+                    -- Keep the old image fully visible until the new frame is decoded.
+                    transition=transitionDuration
+                end
                 if transition>0 then
                     transition=math.max(0,transition-dt)
                     local alpha=1-transition/transitionDuration
@@ -10968,6 +10989,7 @@ if ar.BackgroundAnimation~=false then
                         nextLabel.ImageTransparency=baseTransparency
                         currentLabel,nextLabel=nextLabel,currentLabel
                         pendingFrame=nil
+                        pendingReady=false
                     end
                 end
                 elapsed=elapsed+dt
@@ -10976,9 +10998,11 @@ if ar.BackgroundAnimation~=false then
                     if transition==0 then
                         index=index%85+1
                         pendingFrame=assets[index]
-                        nextLabel.Image=pendingFrame
+                        pendingReady=false
                         nextLabel.ImageTransparency=1
-                        transition=transitionDuration
+                        nextLabel.Image=""
+                        nextLabel.Image=pendingFrame
+                        -- The next RenderStepped starts the crossfade only after IsLoaded.
                     end
                 end
             end)
