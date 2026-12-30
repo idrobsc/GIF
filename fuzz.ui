@@ -10780,81 +10780,128 @@ end
 return".png"
 end
 
--- ROB85 animated background, integrated into the existing background layer.
--- Set BackgroundAnimation=false to restore the original static/video behavior.
+-- ROB85 v4: immutable frame images, bounded loading, overlap before retirement.
 local stopBackgroundAnimation=function()end
 if ar.BackgroundAnimation~=false then
-    local dim=tonumber(ar.BackgroundDim)
-    if dim==nil then dim=0.38 end
-    if dim~=dim or dim==math.huge or dim==-math.huge then dim=0.38 end
-    dim=math.clamp(dim,0,0.8)
-    local baseTransparency=math.clamp(as.BackgroundImageTransparency,0,1)
-    aE=ak("ImageLabel",{
-        BackgroundTransparency=1,
-        Size=UDim2.new(1,0,1,0),
-        Image="",
-        ImageTransparency=baseTransparency,
-        ScaleType="Crop",
-        ClipsDescendants=true,
-    },{
-        ak("UICorner",{CornerRadius=UDim.new(0,as.UICorner)}),
-    })
     do
-        local label=aE
+        local function finite(value,fallback,minimum,maximum)
+            value=tonumber(value)
+            if not value or value~=value or value==math.huge or value==-math.huge then
+                value=fallback
+            end
+            return math.clamp(value,minimum,maximum)
+        end
+        local dim=finite(ar.BackgroundDim,0.38,0,0.8)
+        local opacity=finite(as.BackgroundImageTransparency,0,0,1)
+        local fps=finite(ar.BackgroundFPS,12,1,60)
+        local interval=1/fps
+        local readinessTimeout=finite(ar.BackgroundFrameTimeout,2,0.25,10)
         local alive=true
+        local frames={}
+        local layers={}
         local playback
         local destroySignal
-        local currentLabel=label
-        local nextLabel=nil
-        local transition=0
-        local pendingFrame=nil
-        local pendingReady=false
-        local loadSignals={}
-        local fps=tonumber(ar.BackgroundFPS) or 12
-        if fps~=fps or fps==math.huge or fps<=0 then fps=12 end
-        fps=math.clamp(fps,1,60)
-        local interval=1/fps
-        local urls="https://raw.githubusercontent.com/idrobsc/GIF/refs/heads/main/frame_%03d.jpg"
-        local cache=as.Folder and (as.Folder.."/assets/rob85_frame_%03d.jpg") or "rob85_frame_%03d.jpg"
-        local assets=table.create(85)
+        local current
+        local previous
+        local overlapTicks=0
+        local tickNumber=0
+        local elapsed=0
+        local retryAt=0
         local contentProvider=game:GetService("ContentProvider")
-        -- A child image crossfades over the stable current image, so a newly
-        -- selected frame never replaces an image that is still being displayed.
-        local overlay=ak("ImageLabel",{
-            Name="AnimatedFrameOverlay",
+        local status={Version="4.0",State="Loading",ReadyFrames=0,FailedFrames=0,
+            CurrentFrame=0,LastError=nil}
+        aE=ak("CanvasGroup",{
+            Name="ROB85AnimatedBackground",
+            Size=UDim2.new(1,0,1,0),
             BackgroundTransparency=1,
-            Size=UDim2.new(1,0,1,0),
-            Position=UDim2.new(0,0,0,0),
-            Image="",
-            ImageTransparency=1,
-            ScaleType="Crop",
-            ZIndex=label.ZIndex+1,
+            GroupTransparency=opacity,
+            ClipsDescendants=true,
             Active=false,
             Selectable=false,
-        },nil)
-        overlay.Parent=label
-        nextLabel=overlay
-        for _,imageLayer in ipairs({label,overlay}) do
-            table.insert(loadSignals,imageLayer:GetPropertyChangedSignal("IsLoaded"):Connect(function()
-                if pendingFrame and imageLayer==nextLabel and imageLayer.IsLoaded then
-                    pendingReady=true
-                end
-            end))
-        end
-        -- This dark tint belongs to the background container. Later-created UI
-        -- controls remain above it in the existing WindUI tree order.
+            ZIndex=1,
+        },{
+            ak("UICorner",{CornerRadius=UDim.new(0,as.UICorner)}),
+        })
+        local container=aE
+        as.UIElements.AnimatedBackground=container
         local shade=ak("Frame",{
-            Name="AnimatedBackgroundShade",
-            Size=UDim2.new(1,0,1,0),
-            Position=UDim2.new(0,0,0,0),
-            BackgroundColor3=Color3.new(0,0,0),
-            BackgroundTransparency=1-dim,
-            BorderSizePixel=0,
-            ZIndex=label.ZIndex+2,
-            Active=false,
-            Selectable=false,
-        },nil)
-        shade.Parent=label
+            Name="BackgroundShade",Size=UDim2.new(1,0,1,0),
+            BackgroundColor3=Color3.new(0,0,0),BackgroundTransparency=1-dim,
+            BorderSizePixel=0,Active=false,Selectable=false,ZIndex=3,
+        })
+        shade.Parent=container
+        for index=1,85 do
+            local image=ak("ImageLabel",{
+                Name=string.format("ROB85_Frame_%03d",index),
+                Size=UDim2.new(1,0,1,0),BackgroundTransparency=1,
+                ImageTransparency=1,Image="",ScaleType="Crop",
+                Active=false,Selectable=false,ZIndex=1,
+            })
+            image.Parent=container
+            layers[index]=image
+            frames[index]={Image=image,Prepared=false,Failed=false,AssignedAt=0,
+                Preloaded=false,Warned=false}
+        end
+        -- Images are assigned once during preparation and never replaced in playback.
+        -- A permanent per-frame ImageLabel also avoids missing IsLoaded events on reuse.
+        local function boundedCall(callback,timeout)
+            local completed=false
+            local success,result
+            local worker=task.spawn(function()
+                success,result=pcall(callback)
+                completed=true
+            end)
+            local deadline=os.clock()+timeout
+            while alive and not as.Destroyed and not completed and os.clock()<deadline do
+                task.wait(0.05)
+            end
+            if completed then return success,result end
+            if task.cancel then pcall(task.cancel,worker) end
+            return false,alive and "operation timed out" or "window destroyed"
+        end
+        local function validJpeg(body)
+            return type(body)=="string" and #body>4
+                and body:byte(1)==255 and body:byte(2)==216 and body:byte(3)==255
+        end
+        local function frameReady(index,now)
+            local frame=frames[index]
+            if not frame.Prepared or frame.Failed then return false end
+            if frame.Image.IsLoaded then return true end
+            -- Some custom-asset implementations do not update IsLoaded reliably.
+            -- Successful explicit preloading is a second, bounded readiness path.
+            return frame.Preloaded and now-frame.AssignedAt>=readinessTimeout
+        end
+        local function nextReady(after,now)
+            for step=1,85 do
+                local candidate=(after+step-1)%85+1
+                if candidate~=current and frameReady(candidate,now) then return candidate end
+            end
+        end
+        local function retirePrevious()
+            if previous then
+                layers[previous].ImageTransparency=1
+                layers[previous].ZIndex=1
+                previous=nil
+            end
+        end
+        stopBackgroundAnimation=function()
+            if not alive then return end
+            alive=false
+            retirePrevious()
+            status.State=as.Destroyed and "Destroyed" or "Stopped"
+            if playback then playback:Disconnect() playback=nil end
+            if destroySignal then destroySignal:Disconnect() destroySignal=nil end
+        end
+        destroySignal=container.Destroying:Connect(stopBackgroundAnimation)
+        as.StopBackgroundAnimation=function()stopBackgroundAnimation()end
+        as.GetBackgroundAnimationStatus=function()return table.clone(status)end
+        as.SetBackgroundAnimationFPS=function(_,value)
+            value=tonumber(value)
+            assert(value and value==value and value>0 and value<math.huge,
+                "Background FPS must be a finite positive number")
+            fps=math.clamp(value,1,60)
+            interval=1/fps
+        end
         as.SetBackgroundDim=function(_,value)
             value=tonumber(value)
             assert(value and value==value and value>=0 and value<=0.8,
@@ -10862,150 +10909,154 @@ if ar.BackgroundAnimation~=false then
             dim=value
             shade.BackgroundTransparency=1-dim
         end
-        as.SetBackgroundAnimationFPS=function(_,value)
-            value=tonumber(value)
-            assert(value and value==value and value>0 and value<math.huge,
-                "Background FPS must be a finite positive number")
-            interval=1/math.clamp(value,1,60)
-        end
         as.SetBackgroundAnimationTransparency=function(_,value)
             value=tonumber(value)
             assert(value and value==value and value>=0 and value<=1,
                 "Background image transparency must be between 0 and 1")
-            baseTransparency=value
-            if transition==0 then
-                currentLabel.ImageTransparency=baseTransparency
+            as.BackgroundImageTransparency=value
+            container.GroupTransparency=value
+        end
+        playback=game:GetService("RunService").RenderStepped:Connect(function(dt)
+            if not alive or as.Destroyed or not container.Parent then
+                stopBackgroundAnimation()
+                return
             end
-        end
-        stopBackgroundAnimation=function()
-            if not alive then return end
-            alive=false
-            if playback then playback:Disconnect() playback=nil end
-            if destroySignal then destroySignal:Disconnect() destroySignal=nil end
-            for _,signal in ipairs(loadSignals) do signal:Disconnect() end
-            table.clear(loadSignals)
-        end
-        destroySignal=label.Destroying:Connect(stopBackgroundAnimation)
-        as.StopBackgroundAnimation=function()
-            stopBackgroundAnimation()
-        end
+            tickNumber=tickNumber+1
+            if as.Closed then
+                status.State="Paused"
+                return
+            end
+            local now=os.clock()
+            -- The new, opaque frame is placed above the old frame for two render
+            -- updates. Only after that overlap is the old frame hidden.
+            if previous and tickNumber>=overlapTicks then retirePrevious() end
+            if not current then
+                local first=nextReady(0,now)
+                if not first then return end
+                current=first
+                layers[current].ZIndex=2
+                layers[current].ImageTransparency=0
+                status.CurrentFrame=current
+                status.State="Playing"
+                elapsed=0
+                return
+            end
+            status.State="Playing"
+            elapsed=elapsed+dt
+            if previous or elapsed<interval or now<retryAt then return end
+            local candidate=nextReady(current,now)
+            if not candidate then
+                status.State="WaitingForFrame"
+                retryAt=now+0.1
+                return
+            end
+            -- Never fade both images out, and never clear the current Image.
+            layers[current].ZIndex=1
+            layers[candidate].ZIndex=2
+            layers[candidate].ImageTransparency=0
+            previous=current
+            current=candidate
+            overlapTicks=tickNumber+2
+            elapsed=elapsed%interval
+            status.CurrentFrame=current
+        end)
         task.defer(function()
             local register=getcustomasset or getsynasset
             if type(register)~="function" or type(isfile)~="function"
                 or type(writefile)~="function" or type(readfile)~="function" then
-                warn("[ROB85] Executor needs isfile, readfile, writefile and getcustomasset/getsynasset")
+                status.State="Error"
+                status.LastError="Need isfile, readfile, writefile and getcustomasset/getsynasset"
+                warn("[ROB85 v4] "..status.LastError)
                 return
             end
-            local function validJpeg(body)
-                return type(body)=="string" and #body>4
-                    and body:byte(1)==255 and body:byte(2)==216
-                    and body:byte(3)==255
-            end
+            local cache=as.Folder and (as.Folder.."/assets/rob85_frame_%03d.jpg")
+                or "rob85_frame_%03d.jpg"
+            local urls="https://raw.githubusercontent.com/idrobsc/GIF/refs/heads/main/frame_%03d.jpg"
             local function prepare(index)
+                local frame=frames[index]
                 local path=string.format(cache,index)
+                local cached=false
+                if isfile(path) then
+                    local ok,body=pcall(readfile,path)
+                    cached=ok and validJpeg(body)
+                end
+                local asset
+                local lastError
                 for attempt=1,3 do
-                    if not alive or as.Destroyed then return nil end
+                    if not alive or as.Destroyed then return end
                     local ok,result=pcall(function()
-                        local cached=false
-                        if isfile(path) then
-                            local readOk,body=pcall(readfile,path)
-                            cached=readOk and validJpeg(body)
-                        end
-                        if not cached or attempt>1 then
-                            local body=game:HttpGet(string.format(urls,index))
-                            assert(validJpeg(body),"Download did not return a JPEG")
+                        if not cached then
+                            local downloaded,body=boundedCall(function()
+                                return game:HttpGet(string.format(urls,index))
+                            end,20)
+                            assert(downloaded and validJpeg(body),
+                                "JPEG download failed: "..tostring(downloaded and "invalid JPEG" or body))
                             if not alive or as.Destroyed then return nil end
                             writefile(path,body)
+                            cached=true
                         end
-                        local asset=register(path)
-                        assert(type(asset)=="string" and #asset>0,"Asset registration failed")
-                        local failed=false
-                        contentProvider:PreloadAsync({asset},function(_,status)
-                            if status~=Enum.AssetFetchStatus.Success then failed=true end
-                        end)
-                        assert(not failed,"Image preload failed")
-                        return asset
+                        local value=register(path)
+                        assert(type(value)=="string" and #value>0,"Asset registration failed")
+                        return value
                     end)
-                    if ok and result then return result end
-                    if attempt==3 then
-                        warn("[ROB85] Frame "..index.." failed after 3 attempts: "..tostring(result))
-                        return nil
-                    end
-                    task.wait(attempt)
+                    if ok and result then asset=result break end
+                    lastError=result
+                    cached=false
+                    if attempt<3 then task.wait(0.25*attempt) end
+                end
+                if not alive or as.Destroyed then return end
+                if not asset then
+                    frame.Failed=true
+                    status.FailedFrames=status.FailedFrames+1
+                    status.LastError="Frame "..index..": "..tostring(lastError)
+                    warn("[ROB85 v4] "..status.LastError)
+                    return
+                end
+                frame.Image.Image=asset
+                frame.AssignedAt=os.clock()
+                frame.Prepared=true
+                status.ReadyFrames=status.ReadyFrames+1
+                local loaded,loadError=boundedCall(function()
+                    local failed=false
+                    contentProvider:PreloadAsync({frame.Image},function(_,fetchStatus)
+                        if fetchStatus~=Enum.AssetFetchStatus.Success then failed=true end
+                    end)
+                    assert(not failed,"Texture preload failed")
+                    return true
+                end,8)
+                if not alive or as.Destroyed then return end
+                frame.Preloaded=loaded
+                if not loaded and not frame.Image.IsLoaded then
+                    status.LastError="Frame "..index..": "..tostring(loadError)
+                    warn("[ROB85 v4] "..status.LastError.."; keeping other frames playing")
                 end
             end
-            -- Four workers download concurrently, while array indices preserve order.
-            local nextFrame=1
+            local nextIndex=1
             local remaining=4
-            local failed=false
             for worker=1,4 do
                 task.spawn(function()
                     local ok,err=pcall(function()
-                        while alive and not as.Destroyed and not failed do
-                            local frameIndex=nextFrame
-                            nextFrame=nextFrame+1
-                            if frameIndex>85 then break end
-                            local asset=prepare(frameIndex)
-                            if not asset then failed=true break end
-                            assets[frameIndex]=asset
-                            if frameIndex==1 and alive and not as.Destroyed then label.Image=asset end
+                        while alive and not as.Destroyed do
+                            local index=nextIndex
+                            nextIndex=nextIndex+1
+                            if index>85 then break end
+                            local success,detail=pcall(prepare,index)
+                            if not success then
+                                frames[index].Failed=true
+                                status.FailedFrames=status.FailedFrames+1
+                                status.LastError="Frame "..index..": "..tostring(detail)
+                                warn("[ROB85 v4] "..status.LastError)
+                            end
                         end
                     end)
                     if not ok then
-                        failed=true
-                        warn("[ROB85] Background loader failed: "..tostring(err))
+                        status.LastError=tostring(err)
+                        warn("[ROB85 v4] Loader: "..status.LastError)
                     end
                     remaining=remaining-1
+                    if remaining==0 and status.ReadyFrames==0 then status.State="Error" end
                 end)
             end
-            while remaining>0 and alive and not as.Destroyed do task.wait(0.1) end
-            if not alive or as.Destroyed or failed then return end
-            for frameIndex=1,85 do if not assets[frameIndex] then return end end
-            local index=1
-            local elapsed=0
-            local transitionDuration=math.min(0.12,interval*0.4)
-            label.Image=assets[1]
-            label.ImageTransparency=baseTransparency
-            -- Wait for the initial texture to be available before animation starts.
-            while alive and not as.Destroyed and not label.IsLoaded do task.wait() end
-            if not alive or as.Destroyed then return end
-            playback=game:GetService("RunService").RenderStepped:Connect(function(dt)
-                if not alive or as.Destroyed or not label.Parent then
-                    stopBackgroundAnimation()
-                    return
-                end
-                if as.Closed then return end
-                if transition==0 and pendingFrame and pendingReady then
-                    -- Keep the old image fully visible until the new frame is decoded.
-                    transition=transitionDuration
-                end
-                if transition>0 then
-                    transition=math.max(0,transition-dt)
-                    local alpha=1-transition/transitionDuration
-                    currentLabel.ImageTransparency=baseTransparency+(1-baseTransparency)*alpha
-                    nextLabel.ImageTransparency=1-(1-baseTransparency)*alpha
-                    if transition==0 then
-                        currentLabel.ImageTransparency=1
-                        nextLabel.ImageTransparency=baseTransparency
-                        currentLabel,nextLabel=nextLabel,currentLabel
-                        pendingFrame=nil
-                        pendingReady=false
-                    end
-                end
-                elapsed=elapsed+dt
-                if elapsed>=interval then
-                    elapsed=elapsed%interval
-                    if transition==0 then
-                        index=index%85+1
-                        pendingFrame=assets[index]
-                        pendingReady=false
-                        nextLabel.ImageTransparency=1
-                        nextLabel.Image=""
-                        nextLabel.Image=pendingFrame
-                        -- The next RenderStepped starts the crossfade only after IsLoaded.
-                    end
-                end
-            end)
         end)
     end
 elseif typeof(as.Background)=="string"and aF then
@@ -11544,7 +11595,7 @@ function as.SetBackgroundImage(l,m)
 as.UIElements.Main.Background.ImageLabel.Image=m
 end
 function as.SetBackgroundImageTransparency(l,m)
-local value=math.floor(m*10+0.5)/10
+local value=math.clamp(tonumber(m) or 0,0,1)
 if as.SetBackgroundAnimationTransparency then
 as:SetBackgroundAnimationTransparency(value)
 elseif aE and aE:IsA"ImageLabel"then
@@ -11676,7 +11727,10 @@ Size=UDim2.new(1,0,1,0),
 },Enum.EasingStyle.Exponential,Enum.EasingDirection.Out):Play()
 
 if aE then
-if aE:IsA"VideoFrame"then
+if aE:IsA"CanvasGroup"then
+aE.Visible=true
+al(aE,0.2,{GroupTransparency=as.BackgroundImageTransparency}):Play()
+elseif aE:IsA"VideoFrame"then
 aE.Visible=true
 else
 al(aE,0.2,{
@@ -11749,7 +11803,9 @@ Size=UDim2.new(1,0,1,-240),
 
 
 if aE then
-if aE:IsA"VideoFrame"then
+if aE:IsA"CanvasGroup"then
+al(aE,0.3,{GroupTransparency=1}):Play()
+elseif aE:IsA"VideoFrame"then
 aE.Visible=false
 else
 al(aE,0.3,{
@@ -11786,8 +11842,8 @@ end
 if as.AcrylicPaint and as.AcrylicPaint.Model then
 as.AcrylicPaint.Model:Destroy()
 end
-stopBackgroundAnimation()
 as.Destroyed=true
+stopBackgroundAnimation()
 task.wait(0.4)
 ar.WindUI.ScreenGui:Destroy()
 ar.WindUI.NotificationGui:Destroy()
@@ -12747,4 +12803,5 @@ end
 return aE
 end
 
+aa.ROB85BackgroundVersion="4.0"
 return aa
