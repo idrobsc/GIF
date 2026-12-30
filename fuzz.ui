@@ -10784,12 +10784,18 @@ end
 -- Set BackgroundAnimation=false to restore the original static/video behavior.
 local stopBackgroundAnimation=function()end
 if ar.BackgroundAnimation~=false then
+    local dim=tonumber(ar.BackgroundDim)
+    if dim==nil then dim=0.38 end
+    if dim~=dim or dim==math.huge or dim==-math.huge then dim=0.38 end
+    dim=math.clamp(dim,0,0.8)
+    local baseTransparency=math.clamp(as.BackgroundImageTransparency,0,1)
     aE=ak("ImageLabel",{
         BackgroundTransparency=1,
         Size=UDim2.new(1,0,1,0),
         Image="",
-        ImageTransparency=as.BackgroundImageTransparency,
+        ImageTransparency=baseTransparency,
         ScaleType="Crop",
+        ClipsDescendants=true,
     },{
         ak("UICorner",{CornerRadius=UDim.new(0,as.UICorner)}),
     })
@@ -10798,6 +10804,10 @@ if ar.BackgroundAnimation~=false then
         local alive=true
         local playback
         local destroySignal
+        local currentLabel=label
+        local nextLabel=nil
+        local transition=0
+        local pendingFrame=nil
         local fps=tonumber(ar.BackgroundFPS) or 12
         if fps~=fps or fps==math.huge or fps<=0 then fps=12 end
         fps=math.clamp(fps,1,60)
@@ -10806,6 +10816,56 @@ if ar.BackgroundAnimation~=false then
         local cache=as.Folder and (as.Folder.."/assets/rob85_frame_%03d.jpg") or "rob85_frame_%03d.jpg"
         local assets=table.create(85)
         local contentProvider=game:GetService("ContentProvider")
+        -- A child image crossfades over the stable current image, so a newly
+        -- selected frame never replaces an image that is still being displayed.
+        local overlay=ak("ImageLabel",{
+            Name="AnimatedFrameOverlay",
+            BackgroundTransparency=1,
+            Size=UDim2.new(1,0,1,0),
+            Position=UDim2.new(0,0,0,0),
+            Image="",
+            ImageTransparency=1,
+            ScaleType="Crop",
+            Active=false,
+            Selectable=false,
+        },nil)
+        overlay.Parent=label
+        nextLabel=overlay
+        -- This dark tint belongs to the background container. Later-created UI
+        -- controls remain above it in the existing WindUI tree order.
+        local shade=ak("Frame",{
+            Name="AnimatedBackgroundShade",
+            Size=UDim2.new(1,0,1,0),
+            Position=UDim2.new(0,0,0,0),
+            BackgroundColor3=Color3.new(0,0,0),
+            BackgroundTransparency=1-dim,
+            BorderSizePixel=0,
+            Active=false,
+            Selectable=false,
+        },nil)
+        shade.Parent=label
+        as.SetBackgroundDim=function(_,value)
+            value=tonumber(value)
+            assert(value and value==value and value>=0 and value<=0.8,
+                "Background dim must be between 0 and 0.8")
+            dim=value
+            shade.BackgroundTransparency=1-dim
+        end
+        as.SetBackgroundAnimationFPS=function(_,value)
+            value=tonumber(value)
+            assert(value and value==value and value>0 and value<math.huge,
+                "Background FPS must be a finite positive number")
+            interval=1/math.clamp(value,1,60)
+        end
+        as.SetBackgroundAnimationTransparency=function(_,value)
+            value=tonumber(value)
+            assert(value and value==value and value>=0 and value<=1,
+                "Background image transparency must be between 0 and 1")
+            baseTransparency=value
+            if transition==0 then
+                currentLabel.ImageTransparency=baseTransparency
+            end
+        end
         stopBackgroundAnimation=function()
             if not alive then return end
             alive=false
@@ -10813,12 +10873,6 @@ if ar.BackgroundAnimation~=false then
             if destroySignal then destroySignal:Disconnect() destroySignal=nil end
         end
         destroySignal=label.Destroying:Connect(stopBackgroundAnimation)
-        as.SetBackgroundAnimationFPS=function(_,value)
-            value=tonumber(value)
-            assert(value and value==value and value>0 and value<math.huge,
-                "Background FPS must be a finite positive number")
-            interval=1/math.clamp(value,1,60)
-        end
         as.StopBackgroundAnimation=function()
             stopBackgroundAnimation()
         end
@@ -10875,13 +10929,13 @@ if ar.BackgroundAnimation~=false then
                 task.spawn(function()
                     local ok,err=pcall(function()
                         while alive and not as.Destroyed and not failed do
-                            local index=nextFrame
+                            local frameIndex=nextFrame
                             nextFrame=nextFrame+1
-                            if index>85 then break end
-                            local asset=prepare(index)
+                            if frameIndex>85 then break end
+                            local asset=prepare(frameIndex)
                             if not asset then failed=true break end
-                            assets[index]=asset
-                            if index==1 and alive and not as.Destroyed then label.Image=asset end
+                            assets[frameIndex]=asset
+                            if frameIndex==1 and alive and not as.Destroyed then label.Image=asset end
                         end
                     end)
                     if not ok then
@@ -10893,9 +10947,10 @@ if ar.BackgroundAnimation~=false then
             end
             while remaining>0 and alive and not as.Destroyed do task.wait(0.1) end
             if not alive or as.Destroyed or failed then return end
-            for index=1,85 do if not assets[index] then return end end
+            for frameIndex=1,85 do if not assets[frameIndex] then return end end
             local index=1
             local elapsed=0
+            local transitionDuration=math.min(0.12,interval*0.4)
             label.Image=assets[1]
             playback=game:GetService("RunService").RenderStepped:Connect(function(dt)
                 if not alive or as.Destroyed or not label.Parent then
@@ -10903,12 +10958,28 @@ if ar.BackgroundAnimation~=false then
                     return
                 end
                 if as.Closed then return end
+                if transition>0 then
+                    transition=math.max(0,transition-dt)
+                    local alpha=1-transition/transitionDuration
+                    currentLabel.ImageTransparency=baseTransparency+(1-baseTransparency)*alpha
+                    nextLabel.ImageTransparency=1-(1-baseTransparency)*alpha
+                    if transition==0 then
+                        currentLabel.ImageTransparency=1
+                        nextLabel.ImageTransparency=baseTransparency
+                        currentLabel,nextLabel=nextLabel,currentLabel
+                        pendingFrame=nil
+                    end
+                end
                 elapsed=elapsed+dt
                 if elapsed>=interval then
-                    -- Advance one frame per update so every image appears even at low FPS.
                     elapsed=elapsed%interval
-                    index=index%85+1
-                    label.Image=assets[index]
+                    if transition==0 then
+                        index=index%85+1
+                        pendingFrame=assets[index]
+                        nextLabel.Image=pendingFrame
+                        nextLabel.ImageTransparency=1
+                        transition=transitionDuration
+                    end
                 end
             end)
         end)
@@ -11449,10 +11520,13 @@ function as.SetBackgroundImage(l,m)
 as.UIElements.Main.Background.ImageLabel.Image=m
 end
 function as.SetBackgroundImageTransparency(l,m)
-if aE and aE:IsA"ImageLabel"then
-aE.ImageTransparency=math.floor(m*10+0.5)/10
+local value=math.floor(m*10+0.5)/10
+if as.SetBackgroundAnimationTransparency then
+as:SetBackgroundAnimationTransparency(value)
+elseif aE and aE:IsA"ImageLabel"then
+aE.ImageTransparency=value
 end
-as.BackgroundImageTransparency=math.floor(m*10+0.5)/10
+as.BackgroundImageTransparency=value
 end
 
 function as.SetBackgroundTransparency(l,m)
